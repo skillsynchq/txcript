@@ -522,7 +522,13 @@ impl ClaudeStore {
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if stem.len() < 8 || stem == exclude_id || !stem[..8].eq_ignore_ascii_case(prefix) {
+            // `get` is `None` when byte 8 falls inside a multi-byte character
+            // (or the stem is shorter than 8 bytes): not a hex-prefix match.
+            if stem == exclude_id
+                || !stem
+                    .get(..8)
+                    .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            {
                 continue;
             }
             if found.is_some() {
@@ -1604,9 +1610,11 @@ pub(crate) fn team_lead_prefix(records: &[Record]) -> Option<String> {
 fn resolve_team_lineage(out: &mut [Discovered<PathBuf>], hints: &[Option<String>]) {
     let mut by_prefix: HashMap<String, Vec<usize>> = HashMap::new();
     for (index, discovered) in out.iter().enumerate() {
-        if discovered.meta.id.len() >= 8 {
+        // `get` is `None` when byte 8 falls inside a multi-byte character
+        // (or the id is shorter than 8 bytes): such an id has no hex prefix.
+        if let Some(head) = discovered.meta.id.get(..8) {
             by_prefix
-                .entry(discovered.meta.id[..8].to_ascii_lowercase())
+                .entry(head.to_ascii_lowercase())
                 .or_default()
                 .push(index);
         }

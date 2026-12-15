@@ -703,6 +703,60 @@ fn discover_leaves_lineage_none_when_the_lead_prefix_is_ambiguous() {
     assert!(teammate.meta.lineage.is_none());
 }
 
+/// A session id whose byte 8 falls inside a multi-byte character (`é` is two
+/// bytes, so bytes 7..9) must not panic `discover`'s prefix index, and cannot
+/// be a hex-prefix match for any lead.
+#[test]
+fn teammate_lineage_ignores_non_ascii_session_ids_in_discover() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("-work-repo");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let odd_id = "abcdefg\u{e9}-session";
+    std::fs::write(
+        project.join(format!("{odd_id}.jsonl")),
+        teammate_line(odd_id, None, None),
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("teammate.jsonl"),
+        teammate_line("teammate", Some("session-abcdefg1"), Some("tr-ru")),
+    )
+    .unwrap();
+
+    let store = claude_code::ClaudeStore::new(dir.path());
+    let found = store.discover().unwrap();
+    assert_eq!(found.len(), 2);
+    let teammate = found.iter().find(|d| d.meta.id == "teammate").unwrap();
+    assert!(teammate.meta.lineage.is_none());
+}
+
+/// `load` resolves a teammate's lead from sibling filenames; a sibling whose
+/// stem has a multi-byte character across byte 8 must be skipped, not panic.
+/// Only `load` runs here, so this reaches `resolve_team_lead` on its own.
+#[test]
+fn teammate_lineage_ignores_non_ascii_sibling_filenames_in_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("-work-repo");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let odd_id = "abcdefg\u{e9}-session";
+    std::fs::write(
+        project.join(format!("{odd_id}.jsonl")),
+        teammate_line(odd_id, None, None),
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("teammate.jsonl"),
+        teammate_line("teammate", Some("session-35838766"), Some("tr-ru")),
+    )
+    .unwrap();
+
+    let store = claude_code::ClaudeStore::new(dir.path());
+    let loaded = store.load(&project.join("teammate.jsonl")).unwrap();
+    assert!(loaded.meta.lineage.is_none());
+}
+
 /// The compaction summary repeats history the file still holds before its
 /// `compact_boundary`: it is not a user turn (#100).
 #[test]
