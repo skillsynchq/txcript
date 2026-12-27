@@ -25,6 +25,8 @@
 //! txcript view <id>[#range]             # view a session; compact text when piped
 //!     [--from <harness>]                    #   scope the id lookup to one harness
 //!     [--no-pager]                          #   print the terminal view directly
+//!     [--outline]                           #   one-line-per-message outline
+//!     [--roles <list>]                      #   comma-separated: user,assistant,tool,reasoning
 //! txcript query '<pattern>'             # one-shot literal search, ranked hits
 //! txcript query                         # interactive picker; Enter continues
 //!     [--from <harness>]                    #   search only <harness> (default: all)
@@ -228,6 +230,14 @@ pub enum SessionCommand {
         /// Print the human-facing view directly instead of opening a pager
         #[arg(long)]
         no_pager: bool,
+        /// Print a compact one-line-per-message outline (1-based ordinal,
+        /// role, tool counts, and truncated first line) instead of full bodies
+        #[arg(long)]
+        outline: bool,
+        /// Keep only these comma-separated roles/blocks (`user`, `assistant`,
+        /// `tool`, `reasoning`), hiding others while keeping 1-based ordinals
+        #[arg(long, value_name = "ROLES")]
+        roles: Option<String>,
     },
     /// Write a session as a Simple interchange document
     ///
@@ -411,7 +421,9 @@ pub fn run_session(command: SessionCommand, options: &Options) -> Result<ExitCod
             source,
             from,
             no_pager,
-        } => view::cmd_view(&source, from, no_pager),
+            outline,
+            roles,
+        } => view::cmd_view(&source, from, no_pager, outline, roles.as_deref()),
         SessionCommand::Export { source, from, out } => {
             export::cmd_export(&source, from, out.as_deref())
         }

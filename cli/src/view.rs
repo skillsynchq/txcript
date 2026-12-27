@@ -67,7 +67,17 @@ pub fn load_source(
     Ok((common, request))
 }
 
-pub fn cmd_view(source: &str, from: Option<HarnessId>, no_pager: bool) -> Result<ExitCode, String> {
+pub fn cmd_view(
+    source: &str,
+    from: Option<HarnessId>,
+    no_pager: bool,
+    outline: bool,
+    roles: Option<&str>,
+) -> Result<ExitCode, String> {
+    let filters = match roles {
+        Some(spec) => parse_roles(spec)?,
+        None => Filters::default(),
+    };
     let (common, request) = load_source(source, from)?;
 
     let total = common.body.len();
@@ -75,15 +85,23 @@ pub fn cmd_view(source: &str, from: Option<HarnessId>, no_pager: bool) -> Result
         Some(req) => req.resolve(total)?,
         None => Span(0..total),
     };
+    let out_of_bounds = || format!("range is out of bounds — the session has {total} messages");
+    if outline {
+        let text = text::to_outline_fragment(&common, &span, filters.to_text_filters())
+            .ok_or_else(out_of_bounds)?;
+        return write_stream(std::io::stdout().lock(), text.as_bytes())
+            .map(|()| ExitCode::SUCCESS)
+            .map_err(|error| format!("writing stdout: {error}"));
+    }
     let stdout_is_terminal = std::io::stdout().is_terminal();
     let (columns, rows) = terminal_size::terminal_size().map_or((80, 24), |(width, height)| {
         (usize::from(width.0), usize::from(height.0))
     });
     let width = render_width(columns);
-    let out_of_bounds = || format!("range is out of bounds — the session has {total} messages");
     if !stdout_is_terminal {
         // `resolve` bounds-checked against `total`, so the render lands.
-        let text = text::to_text_fragment(&common, &span).ok_or_else(out_of_bounds)?;
+        let text = text::to_text_fragment_filtered(&common, &span, filters.to_text_filters())
+            .ok_or_else(out_of_bounds)?;
         return write_stream(std::io::stdout().lock(), text.as_bytes())
             .map(|()| ExitCode::SUCCESS)
             .map_err(|error| format!("writing stdout: {error}"));
@@ -93,7 +111,7 @@ pub fn cmd_view(source: &str, from: Option<HarnessId>, no_pager: bool) -> Result
     let color = std::env::var_os("NO_COLOR").is_none();
     let mut document = Document::new(common, span, color, inline_images(pager));
     let rendered = document
-        .render(width, Filters::default())
+        .render(width, filters)
         .ok_or_else(out_of_bounds)?;
     match pager {
         // A view that fits on the screen reads better printed than paged.
@@ -173,7 +191,53 @@ impl Default for Filters {
     }
 }
 
+/// Parse a comma-separated `--roles` filter list (`user`, `assistant`,
+/// `tool`/`tools`, `reasoning`/`thinking`).
+pub(crate) fn parse_roles(spec: &str) -> Result<Filters, String> {
+    let mut filters = Filters {
+        user: false,
+        assistant: false,
+        tools: false,
+        reasoning: false,
+        preserve_empty: false,
+    };
+    let mut count = 0usize;
+    for raw in spec.split(',') {
+        let token = raw.trim().to_ascii_lowercase();
+        if token.is_empty() {
+            continue;
+        }
+        match token.as_str() {
+            "user" => filters.user = true,
+            "assistant" => filters.assistant = true,
+            "tool" | "tools" => filters.tools = true,
+            "reasoning" | "thinking" => filters.reasoning = true,
+            other => {
+                return Err(format!(
+                    "unknown role `{other}` (expected user, assistant, tool, or reasoning)"
+                ));
+            }
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return Err(
+            "--roles requires at least one of: user, assistant, tool, reasoning".to_string(),
+        );
+    }
+    Ok(filters)
+}
+
 impl Filters {
+    pub(crate) const fn to_text_filters(self) -> text::TextFilters {
+        text::TextFilters {
+            user: self.user,
+            assistant: self.assistant,
+            tools: self.tools,
+            reasoning: self.reasoning,
+        }
+    }
+
     pub(crate) fn crop() -> Self {
         Self {
             preserve_empty: true,
@@ -1147,5 +1211,37 @@ mod tests {
             std::fs::read_to_string(destination).unwrap(),
             "rendered session\n"
         );
+    }
+
+
+    #[test]
+    fn outline_and_roles_flags_parse_and_validate() {
+        let cli = crate::Cli::try_parse_from([
+            "txcript",
+            "view",
+            "session-123",
+            "--outline",
+            "--roles",
+            "user,assistant",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            crate::Command::Session(crate::SessionCommand::View {
+                outline: true,
+                ref roles,
+                ..
+            }) if roles.as_deref() == Some("user,assistant")
+        ));
+
+        let ua = parse_roles("user, assistant").unwrap();
+        assert!(ua.user && ua.assistant && !ua.tools && !ua.reasoning);
+
+        let all = parse_roles("user,assistant,tools,thinking").unwrap();
+        assert!(all.user && all.assistant && all.tools && all.reasoning);
+
+        assert!(parse_roles("").is_err());
+        assert!(parse_roles(" , ").is_err());
+        assert!(parse_roles("user,bogus").is_err());
     }
 }
