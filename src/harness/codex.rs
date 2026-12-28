@@ -1412,11 +1412,18 @@ fn normalize_apply_patch_input(input: Value) -> (String, Value) {
     struct Parser {
         ops: Vec<Op>,
         current: Option<Pending>,
+        /// Set by `*** End of File`: Codex skips the empty lines after it,
+        /// so they are not blank context.
+        after_eof: bool,
     }
     impl Parser {
         /// Fold one patch line into the state; `None` means the patch does
         /// not normalize and the caller keeps the raw envelope.
         fn feed(&mut self, line: &str) -> Option<()> {
+            if self.after_eof && line.is_empty() {
+                return Some(());
+            }
+            self.after_eof = line == "*** End of File";
             if line == "*** Begin Patch" || line == "*** End Patch" || line == "*** End of File" {
                 // Envelope framing carries no file content.
                 Some(())
@@ -1454,18 +1461,28 @@ fn normalize_apply_patch_input(input: Value) -> (String, Value) {
                                 old: Vec::new(),
                                 new: Vec::new(),
                             });
-                        } else if let Some(h) = current.as_mut() {
-                            if let Some(c) = line.strip_prefix(' ') {
-                                h.old.push(c.to_string());
-                                h.new.push(c.to_string());
-                            } else if let Some(c) = line.strip_prefix('-') {
-                                h.old.push(c.to_string());
-                            } else if let Some(c) = line.strip_prefix('+') {
-                                h.new.push(c.to_string());
+                        } else if line.starts_with([' ', '-', '+']) || line.is_empty() {
+                            // Codex lets the first hunk come without an @@,
+                            // so a change or context line opens one. An empty
+                            // line is blank context, but only inside a hunk.
+                            if current.is_none() && !line.is_empty() {
+                                *current = Some(Hunk {
+                                    old: Vec::new(),
+                                    new: Vec::new(),
+                                });
+                            }
+                            if let Some(h) = current.as_mut() {
+                                if let Some(c) = line.strip_prefix('-') {
+                                    h.old.push(c.to_string());
+                                } else if let Some(c) = line.strip_prefix('+') {
+                                    h.new.push(c.to_string());
+                                } else {
+                                    let c = line.strip_prefix(' ').unwrap_or(line);
+                                    h.old.push(c.to_string());
+                                    h.new.push(c.to_string());
+                                }
                             }
                         }
-                        // Update lines before the first @@ have no hunk to
-                        // join; they are envelope noise.
                     }
                     // Content before any file header has no home.
                     None => {}
@@ -1496,6 +1513,7 @@ fn normalize_apply_patch_input(input: Value) -> (String, Value) {
             let mut parser = Parser {
                 ops: Vec::new(),
                 current: None,
+                after_eof: false,
             };
             let single = patch
                 .lines()

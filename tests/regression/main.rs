@@ -7,6 +7,7 @@
 //! belong in `tests/integration/`; see `tests/README.md`.
 
 mod claude_tool_result;
+mod codex_apply_patch_lines;
 mod codex_code_mode;
 #[cfg(feature = "codex_zstd")]
 mod codex_compressed;
