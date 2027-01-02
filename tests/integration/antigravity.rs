@@ -709,3 +709,117 @@ fn text_codec_round_trips_the_body() {
     assert_eq!(back.body, transcript.body);
     assert_eq!(back.meta.id, SESSION);
 }
+
+
+#[test]
+fn title_reads_items_text_cleans_wrappers_and_falls_back_to_system_message() {
+    let t0 = ts("2026-07-07T23:25:41Z");
+
+    let mut item_text = Vec::new();
+    pb_str(
+        &mut item_text,
+        1,
+        "<chat-history-summary>Old turns</chat-history-summary>\n<USER_REQUEST>Fix the flaky cache test</USER_REQUEST>",
+    );
+    let mut user = Vec::new();
+    pb_bytes(&mut user, 3, &item_text);
+    let db = antigravity::AntigravityDb {
+        steps: vec![step_row(0, 14, 3, step_metadata(t0, 4, None, false), 19, &user)],
+        ..empty_db()
+    };
+    let parsed = antigravity::Antigravity::from_text(&serde_json::to_string(&db).unwrap()).unwrap();
+    assert_eq!(parsed.meta.title.as_deref(), Some("Fix the flaky cache test"));
+
+    let mut item_only_summary = Vec::new();
+    pb_str(
+        &mut item_only_summary,
+        1,
+        "<chat-history-summary>Investigate slow discovery</chat-history-summary>",
+    );
+    let mut user2 = Vec::new();
+    pb_bytes(&mut user2, 3, &item_only_summary);
+    let db2 = antigravity::AntigravityDb {
+        steps: vec![step_row(0, 14, 3, step_metadata(t0, 4, None, false), 19, &user2)],
+        ..empty_db()
+    };
+    let parsed2 =
+        antigravity::Antigravity::from_text(&serde_json::to_string(&db2).unwrap()).unwrap();
+    assert_eq!(
+        parsed2.meta.title.as_deref(),
+        Some("Investigate slow discovery")
+    );
+
+    let mut sys = Vec::new();
+    pb_str(
+        &mut sys,
+        1,
+        "[Message] timestamp=2026-12-27T12:00:00Z sender=parent priority=HIGH content=Audit the parser module",
+    );
+    let db3 = antigravity::AntigravityDb {
+        steps: vec![step_row(0, 101, 3, step_metadata(t0, 5, None, false), 114, &sys)],
+        ..empty_db()
+    };
+    let parsed3 =
+        antigravity::Antigravity::from_text(&serde_json::to_string(&db3).unwrap()).unwrap();
+    assert_eq!(
+        parsed3.meta.title.as_deref(),
+        Some("Audit the parser module")
+    );
+    let common3 = antigravity::Antigravity::to_common(&parsed3).unwrap();
+    assert!(common3.body.is_empty());
+}
+
+#[cfg(feature = "opencode")]
+#[test]
+fn load_meta_matches_full_load_and_rejects_foreign_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = antigravity::AntigravityStore::new(dir.path());
+    let saved = store.save(&native_transcript()).unwrap();
+    let full = store.load(&saved.reference).unwrap().meta;
+    let fast = store.load_meta(&saved.reference).unwrap();
+    assert_eq!(fast, full);
+
+    let foreign_path = dir.path().join("conversations").join("foreign.db");
+    let foreign = rusqlite::Connection::open(&foreign_path).unwrap();
+    foreign
+        .execute_batch("CREATE TABLE unrelated (x); INSERT INTO unrelated VALUES (1);")
+        .unwrap();
+    drop(foreign);
+    assert!(store.load_meta(&foreign_path).is_err());
+}
+
+#[test]
+fn title_ignores_inline_and_unclosed_user_request_tags() {
+    let t0 = ts("2026-07-07T23:25:41Z");
+
+    let mut sys = Vec::new();
+    pb_str(
+        &mut sys,
+        1,
+        "[Message] timestamp=2026-12-27T12:00:00Z sender=parent priority=HIGH content=Fix `<USER_REQUEST>` and `<chat-history-summary>` title truncation",
+    );
+    let db = antigravity::AntigravityDb {
+        steps: vec![step_row(0, 101, 3, step_metadata(t0, 5, None, false), 114, &sys)],
+        ..empty_db()
+    };
+    let parsed = antigravity::Antigravity::from_text(&serde_json::to_string(&db).unwrap()).unwrap();
+    assert_eq!(
+        parsed.meta.title.as_deref(),
+        Some("Fix `<USER_REQUEST>` and `<chat-history-summary>` title truncation")
+    );
+
+    let mut item_unclosed = Vec::new();
+    pb_str(&mut item_unclosed, 1, "<USER_REQUEST>Unclosed user request");
+    let mut user = Vec::new();
+    pb_bytes(&mut user, 3, &item_unclosed);
+    let db2 = antigravity::AntigravityDb {
+        steps: vec![step_row(0, 14, 3, step_metadata(t0, 4, None, false), 19, &user)],
+        ..empty_db()
+    };
+    let parsed2 =
+        antigravity::Antigravity::from_text(&serde_json::to_string(&db2).unwrap()).unwrap();
+    assert_eq!(
+        parsed2.meta.title.as_deref(),
+        Some("<USER_REQUEST>Unclosed user request")
+    );
+}

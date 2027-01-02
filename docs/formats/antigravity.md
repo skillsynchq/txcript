@@ -1,8 +1,10 @@
 # Antigravity
 
 Antigravity is Google's agent harness; txcript reads the conversation store of
-its terminal surface, the **Antigravity CLI** (`agy`) — not the Antigravity
-IDE. The CLI is closed source: the GitHub repository is a changelog and issue
+the **Antigravity CLI** (`agy`) at `~/.gemini/antigravity-cli` and discovers
+the **Antigravity Desktop / IDE** store at `~/.gemini/antigravity` when it
+shares the same SQLite schema (deduplicated by session id, preferring the most
+recently modified copy). The CLI is closed source: the GitHub repository is a changelog and issue
 tracker with no implementation, and Google's docs describe conversation
 *management*, never the storage format. Everything below is
 **reverse-engineered** — the SQLite schema from observed session databases,
@@ -76,8 +78,12 @@ message. Native tool names normalize onto txcript's canonical tools
 `replace_file_content` → Edit); anything else — `list_dir`, `grep_search`,
 MCP tools — passes through as `Tool::Raw`. Metadata extraction prefers the
 "main" trajectory blob, falling back to the earliest step timestamp and, for
-the title, the latest checkpoint's summary else the first user message
-truncated to 80 chars.
+the title, the latest checkpoint's summary, else the first non-empty user
+message (`user_response`, `items[].text`, or `query`, with `<USER_REQUEST>` /
+`<chat-history-summary>` wrappers cleaned), else the first system message's
+`content=` body for subagent sessions without user input, truncated to 80
+chars. Discovery queries only metadata and indexed title/model rows rather
+than loading full step histories or brain logs.
 
 txcript's *text* form of a session is JSON with every blob hex-encoded — the
 step below is a real encoding of a user turn (`step_type` 14, done, with a

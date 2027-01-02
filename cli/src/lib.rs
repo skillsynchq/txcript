@@ -1196,7 +1196,18 @@ fn cmd_list(
     since: Option<chrono::DateTime<chrono::Utc>>,
     until: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<(), String> {
-    let sessions = discover_with_spinner(from)?;
+    let sessions = if from == Some(HarnessId::Antigravity)
+        && let Some(limit) = limit
+    {
+        let spinner = spin::Spinner::start("scanning antigravity…");
+        let found = local::discover_antigravity_limited(limit, since, until, |recorded| {
+            cwd.is_none_or(|dir| recorded.is_some_and(|r| under_dir(r, dir)))
+        });
+        spinner.finish();
+        found
+    } else {
+        discover_with_spinner(from)?
+    };
     let listed: Vec<_> = sessions
         .iter()
         .filter(|s| {
@@ -2110,12 +2121,16 @@ fn resume_workdir(cwd: Option<&str>) -> Option<PathBuf> {
 
 fn discover_with_spinner(from: Option<HarnessId>) -> Result<Vec<local::Session>, String> {
     let spinner = spin::Spinner::start("searching local sessions…");
-    let sessions = if matches!(
-        from,
-        Some(HarnessId::ClaudeChat | HarnessId::CoworkRemote | HarnessId::ChatGpt)
-    ) {
-        let harness = from.unwrap_or(HarnessId::ClaudeChat);
-        spinner.set(format!("reading {harness}…"));
+    let sessions = if let Some(harness) = from {
+        let verb = if matches!(
+            harness,
+            HarnessId::ClaudeChat | HarnessId::CoworkRemote | HarnessId::ChatGpt
+        ) {
+            "reading"
+        } else {
+            "scanning"
+        };
+        spinner.set(format!("{verb} {harness}…"));
         local::discover_harness(harness).map_err(|error| error.to_string())?
     } else {
         local::discover_with(|harness, count| {
@@ -2734,7 +2749,10 @@ mod query {
             arrive(n, out);
         });
         let cancelled = (job.cancelled)();
-        if let Some(cache) = cache.as_ref().filter(|_| !cancelled)
+        // Only prune cached rows when scanning every local harness; a scoped
+        // `--from` run does not know whether other harnesses' sessions exist.
+        if job.scope.from.is_none()
+            && let Some(cache) = cache.as_ref().filter(|_| !cancelled)
             && let Err(e) = lock(cache).retain(&live)
         {
             eprintln!("warning: search cache not updated: {e}");
