@@ -395,18 +395,24 @@ fn db_to_messages(db: &AntigravityDb, meta: &Meta) -> Vec<Message> {
     messages
 }
 
+/// `CortexStepUserInput` text: `user_response` (2), then `items[].text`
+/// (3.1), then `query` (1).
+fn user_input_text(input: &[(u32, PbValue<'_>)]) -> Option<String> {
+    pb_str(input, 2)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            pb_subs(input, 3)
+                .into_iter()
+                .find_map(|item| pb_str(&pb_fields(item), 1).filter(|s| !s.trim().is_empty()))
+        })
+        .or_else(|| pb_str(input, 1).filter(|s| !s.trim().is_empty()))
+}
+
 /// `CortexStepUserInput`: clean text in `user_response` (2) / `items[].text`
 /// (3.1) / `query` (1); inline images in `images` (5).
 fn user_input_message(payload: &[(u32, PbValue<'_>)], ts: DateTime<Utc>) -> Option<Message> {
     let input = pb_sub(payload, 19).map(pb_fields)?;
-    let text = pb_str(&input, 2)
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            pb_subs(&input, 3)
-                .into_iter()
-                .find_map(|item| pb_str(&pb_fields(item), 1).filter(|s| !s.trim().is_empty()))
-        })
-        .or_else(|| pb_str(&input, 1).filter(|s| !s.trim().is_empty()));
+    let text = user_input_text(&input);
 
     let mut content = Vec::new();
     if let Some(text) = text {
@@ -1680,29 +1686,26 @@ fn meta_from_db(db: &AntigravityDb) -> Meta {
         })
         .unwrap_or_else(|| DateTime::from_timestamp_millis(0).unwrap_or_else(Utc::now));
 
-    // The latest checkpoint's title wins; the first user message seeds a
-    // fallback.
+    // The latest checkpoint's title wins; then the first non-empty user
+    // message (unwrapping `<USER_REQUEST>` / `<chat-history-summary>` noise);
+    // finally, for subagent sessions with no user input, the first system
+    // message's content.
     let title = steps
         .iter()
         .rev()
         .filter(|step| step.step_type == STEP_CHECKPOINT)
-        .find_map(|step| {
-            let payload = pb_fields(&step.step_payload);
-            let checkpoint = pb_sub(&payload, 30).map(pb_fields)?;
-            pb_str(&checkpoint, 10)
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| pb_str(&checkpoint, 4).filter(|s| !s.trim().is_empty()))
-        })
+        .find_map(|step| checkpoint_title(&step.step_payload))
         .or_else(|| {
             steps
                 .iter()
                 .filter(|step| step.step_type == STEP_USER_INPUT)
-                .find_map(|step| {
-                    let payload = pb_fields(&step.step_payload);
-                    let input = pb_sub(&payload, 19).map(pb_fields)?;
-                    pb_str(&input, 2).filter(|s| !s.trim().is_empty())
-                })
-                .map(|text| truncate_title(&text))
+                .find_map(|step| user_step_title(&step.step_payload))
+        })
+        .or_else(|| {
+            steps
+                .iter()
+                .filter(|step| step.step_type == STEP_SYSTEM_MESSAGE)
+                .find_map(|step| system_step_title(&step.step_payload))
         });
 
     let model = steps
@@ -1728,6 +1731,132 @@ fn meta_from_db(db: &AntigravityDb) -> Meta {
     }
 }
 
+fn checkpoint_title(step_payload: &[u8]) -> Option<String> {
+    let payload = pb_fields(step_payload);
+    let checkpoint = pb_sub(&payload, 30).map(pb_fields)?;
+    pb_str(&checkpoint, 10)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| pb_str(&checkpoint, 4).filter(|s| !s.trim().is_empty()))
+}
+
+fn user_step_title(step_payload: &[u8]) -> Option<String> {
+    let payload = pb_fields(step_payload);
+    let input = pb_sub(&payload, 19).map(pb_fields)?;
+    let raw = user_input_text(&input)?;
+    clean_title_text(&raw)
+}
+
+fn system_step_title(step_payload: &[u8]) -> Option<String> {
+    let payload = pb_fields(step_payload);
+    let sys = pb_sub(&payload, 114).map(pb_fields)?;
+    let raw = pb_str(&sys, 1)?;
+    let body = extract_system_message_body(&raw);
+    clean_title_text(body)
+}
+
+fn extract_system_message_body(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("[Message] ")
+        && let Some(pos) = trimmed.find(" content=")
+    {
+        return &trimmed[pos + " content=".len()..];
+    }
+    trimmed
+}
+
+/// Remove XML wrapper blocks like `<chat-history-summary>` or isolate
+/// `<USER_REQUEST>` inner text before truncating for a listing title.
+fn clean_title_text(raw: &str) -> Option<String> {
+    let inner = if let Some(extracted) = extract_tag_inner(raw, "USER_REQUEST") {
+        extracted.to_string()
+    } else {
+        let stripped = strip_tag_blocks(raw, "chat-history-summary");
+        let stripped = strip_tag_wrappers(&stripped, "EXTREMELY_IMPORTANT");
+        if stripped.trim().is_empty() {
+            extract_tag_inner(raw, "chat-history-summary")
+                .map_or(stripped, ToString::to_string)
+        } else {
+            stripped
+        }
+    };
+    let trimmed = inner.trim();
+    (!trimmed.is_empty()).then(|| truncate_title(trimmed))
+}
+
+fn is_line_start_boundary(prefix: &str) -> bool {
+    let line_prefix = prefix.rsplit_once('\n').map_or(prefix, |(_, tail)| tail);
+    line_prefix
+        .bytes()
+        .all(|b| matches!(b, b' ' | b'\t' | b'\r'))
+}
+
+fn is_line_end_boundary(suffix: &str) -> bool {
+    let line_suffix = suffix.split_once('\n').map_or(suffix, |(head, _)| head);
+    line_suffix
+        .bytes()
+        .all(|b| matches!(b, b' ' | b'\t' | b'\r'))
+}
+
+fn find_paired_close(text: &str, body_start: usize, close: &str) -> Option<(usize, usize)> {
+    let rest = &text[body_start..];
+    let mut close_from = 0;
+    while let Some(rel_end) = rest[close_from..].find(close) {
+        let close_start = close_from + rel_end;
+        let close_end = close_start + close.len();
+        if is_line_end_boundary(&rest[close_end..]) {
+            return Some((body_start + close_start, body_start + close_end));
+        }
+        close_from = close_end;
+    }
+    None
+}
+
+fn extract_tag_inner<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut search_from = 0;
+    while let Some(rel_start) = text[search_from..].find(&open) {
+        let open_start = search_from + rel_start;
+        let body_start = open_start + open.len();
+        if is_line_start_boundary(&text[..open_start])
+            && let Some((close_start, _)) = find_paired_close(text, body_start, &close)
+        {
+            return Some(text[body_start..close_start].trim());
+        }
+        search_from = body_start;
+    }
+    None
+}
+
+fn strip_tag_blocks(text: &str, tag: &str) -> String {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    let mut search_from = 0;
+    while let Some(rel_start) = text[search_from..].find(&open) {
+        let open_start = search_from + rel_start;
+        let body_start = open_start + open.len();
+        if is_line_start_boundary(&text[..open_start])
+            && let Some((_, close_end)) = find_paired_close(text, body_start, &close)
+        {
+            out.push_str(&text[cursor..open_start]);
+            cursor = close_end;
+            search_from = close_end;
+            continue;
+        }
+        search_from = body_start;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn strip_tag_wrappers(text: &str, tag: &str) -> String {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    text.replace(&open, "").replace(&close, "")
+}
+
 fn truncate_title(text: &str) -> String {
     const MAX: usize = 80;
     let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1742,8 +1871,8 @@ fn truncate_title(text: &str) -> String {
 
 // -- store -----------------------------------------------------------------
 
-/// Reads and writes Antigravity conversations under a CLI data root
-/// (default `~/.gemini/antigravity-cli`).
+/// Reads and writes Antigravity conversations under a CLI or Desktop data
+/// root (`~/.gemini/antigravity-cli` or `~/.gemini/antigravity`).
 #[derive(Debug, Clone)]
 pub struct AntigravityStore {
     pub root: PathBuf,
@@ -1754,10 +1883,74 @@ impl AntigravityStore {
         Self { root: root.into() }
     }
 
-    /// The default data root, `~/.gemini/antigravity-cli`.
+    /// The default CLI data root, `~/.gemini/antigravity-cli`.
     #[must_use]
     pub fn default_root() -> Option<Self> {
         super::home_dir().map(|home| Self::new(home.join(".gemini").join("antigravity-cli")))
+    }
+
+    /// All default discovery roots: CLI (`~/.gemini/antigravity-cli`) first,
+    /// then Desktop / IDE (`~/.gemini/antigravity`).
+    #[must_use]
+    pub fn default_roots() -> Vec<Self> {
+        let Some(home) = super::home_dir() else {
+            return Vec::new();
+        };
+        let gemini = home.join(".gemini");
+        vec![
+            Self::new(gemini.join("antigravity-cli")),
+            Self::new(gemini.join("antigravity")),
+        ]
+    }
+
+    /// Return the default store whose `conversations/` directory owns
+    /// `db_path`, if any.
+    #[cfg(feature = "opencode")]
+    #[must_use]
+    pub fn default_store_for(db_path: &std::path::Path) -> Option<Self> {
+        let parent = db_path.parent()?;
+        let parent_canon = parent.canonicalize().ok();
+        Self::default_roots().into_iter().find(|store| {
+            let conv = store.conversations_dir();
+            conv == parent
+                || parent_canon
+                    .as_deref()
+                    .is_some_and(|p| conv.canonicalize().ok().as_deref() == Some(p))
+        })
+    }
+
+    /// List `*.db` paths under this store's `conversations/` directory paired
+    /// with their filesystem mtime (when readable).
+    #[cfg(feature = "opencode")]
+    #[must_use]
+    pub fn list_db_paths(&self) -> Vec<(PathBuf, Option<DateTime<Utc>>)> {
+        fs::read_dir(self.conversations_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "db"))
+            .map(|path| {
+                let mtime = fs::metadata(&path)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .map(DateTime::<Utc>::from);
+                (path, mtime)
+            })
+            .collect()
+    }
+
+    /// Read session metadata from `db_path` without loading full step history,
+    /// auxiliary blob tables, or brain transcript logs.
+    ///
+    /// # Errors
+    /// Returns an error when `db_path` cannot be opened or is not an
+    /// Antigravity conversation database.
+    #[cfg(feature = "opencode")]
+    pub fn load_meta(&self, db_path: &std::path::Path) -> Result<Meta> {
+        let mut meta = read_meta(db_path)?;
+        backfill_meta(&mut meta, db_path);
+        Ok(meta)
     }
 
     #[cfg(feature = "opencode")]
@@ -1778,23 +1971,19 @@ impl Store for AntigravityStore {
 
     fn discover(&self) -> Result<Vec<Discovered<PathBuf>>> {
         // A missing root has no sessions; unreadable entries are skipped.
-        Ok(fs::read_dir(self.conversations_dir())
+        let paths: Vec<PathBuf> = self
+            .list_db_paths()
             .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "db"))
-            .filter_map(|path| {
-                // Pre-`.db` `.pb` files and foreign SQLite files don't parse.
-                let body = read_db(&path, &self.root).ok()?;
-                let mut meta = meta_from_db(&body);
-                backfill_meta(&mut meta, &path);
-                Some(Discovered {
-                    meta,
-                    reference: path,
-                })
+            .map(|(path, _)| path)
+            .collect();
+        Ok(super::filter_map_parallel(&paths, |path| {
+            // Pre-`.db` `.pb` files and foreign SQLite files don't parse.
+            let meta = self.load_meta(path).ok()?;
+            Some(Discovered {
+                meta,
+                reference: path.clone(),
             })
-            .collect())
+        }))
     }
 
     fn load(&self, reference: &PathBuf) -> Result<Transcript<Antigravity>> {
@@ -1935,6 +2124,127 @@ fn backfill_meta(meta: &mut Meta, db_path: &Path) {
             .and_then(|m| m.modified().ok())
             .map_or_else(Utc::now, DateTime::from);
     }
+}
+
+#[allow(clippy::too_many_lines)]
+#[cfg(feature = "opencode")]
+fn read_meta(db_path: &Path) -> Result<Meta> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(sqlite_err)?;
+
+    // Require `trajectory_meta` to exist so foreign SQLite files are rejected.
+    let cascade_id: Option<String> = {
+        let mut stmt = conn
+            .prepare("SELECT cascade_id FROM trajectory_meta ORDER BY trajectory_id LIMIT 1")
+            .map_err(sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(sqlite_err)?;
+        match rows.next().map_err(sqlite_err)? {
+            Some(row) => row.get::<_, Option<String>>(0).map_err(sqlite_err)?,
+            None => None,
+        }
+    };
+
+    let main_bytes: Vec<u8> = conn
+        .query_row(
+            "SELECT data FROM trajectory_metadata_blob WHERE id = 'main' LIMIT 1",
+            [],
+            |row| row.get::<_, Option<Vec<u8>>>(0),
+        )
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let main_fields = pb_fields(&main_bytes);
+
+    let id = cascade_id
+        .filter(|id| !id.is_empty())
+        .or_else(|| pb_str(&main_fields, 6))
+        .unwrap_or_default();
+
+    let workspace = pb_sub(&main_fields, 1).map(pb_fields).unwrap_or_default();
+    let cwd = pb_str(&workspace, 1)
+        .or_else(|| pb_str(&main_fields, 7))
+        .as_deref()
+        .map(strip_file_uri)
+        .filter(|s| !s.is_empty());
+    let git_branch = pb_str(&workspace, 4).filter(|s| !s.is_empty());
+
+    let query_blobs = |sql: &str, step_type: i64| -> Vec<Vec<u8>> {
+        let Ok(mut stmt) = conn.prepare(sql) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![step_type], |row| {
+            Ok(row.get::<_, Option<Vec<u8>>>(0)?.unwrap_or_default())
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(std::result::Result::ok).collect()
+    };
+
+    let timestamp = pb_sub(&main_fields, 2)
+        .and_then(pb_timestamp)
+        .or_else(|| {
+            let first: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT step_payload FROM steps ORDER BY idx ASC LIMIT 1",
+                    [],
+                    |row| row.get::<_, Option<Vec<u8>>>(0),
+                )
+                .ok()
+                .flatten();
+            let bytes = first?;
+            let payload = pb_fields(&bytes);
+            let meta_fields = pb_sub(&payload, 5).map(pb_fields)?;
+            pb_sub(&meta_fields, 1).and_then(pb_timestamp)
+        })
+        .unwrap_or_else(|| DateTime::from_timestamp_millis(0).unwrap_or_else(Utc::now));
+
+    let title = query_blobs(
+        "SELECT step_payload FROM steps WHERE step_type = ?1 ORDER BY idx DESC LIMIT 5",
+        STEP_CHECKPOINT,
+    )
+    .iter()
+    .find_map(|bytes| checkpoint_title(bytes))
+    .or_else(|| {
+        query_blobs(
+            "SELECT step_payload FROM steps WHERE step_type = ?1 ORDER BY idx ASC LIMIT 5",
+            STEP_USER_INPUT,
+        )
+        .iter()
+        .find_map(|bytes| user_step_title(bytes))
+    })
+    .or_else(|| {
+        query_blobs(
+            "SELECT step_payload FROM steps WHERE step_type = ?1 ORDER BY idx ASC LIMIT 3",
+            STEP_SYSTEM_MESSAGE,
+        )
+        .iter()
+        .find_map(|bytes| system_step_title(bytes))
+    });
+
+    let model = query_blobs(
+        "SELECT step_payload FROM steps WHERE step_type = ?1 ORDER BY idx DESC LIMIT 1",
+        STEP_PLANNER_RESPONSE,
+    )
+    .into_iter()
+    .find_map(|bytes| {
+        let payload = pb_fields(&bytes);
+        let meta_fields = pb_sub(&payload, 5).map(pb_fields)?;
+        pb_uint(&meta_fields, 11).map(model_name)
+    });
+
+    Ok(Meta {
+        id,
+        timestamp,
+        cwd,
+        git_branch,
+        title,
+        cli_version: None,
+        model,
+        lineage: None,
+    })
 }
 
 // One straight-line SELECT per table; splitting hides the schema.
@@ -2248,5 +2558,73 @@ mod serde_hex {
     {
         let s = String::deserialize(deserializer)?;
         super::hex_decode(&s).map_err(de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clean_title_text, extract_tag_inner};
+
+    #[test]
+    fn extract_tag_inner_requires_paired_block_boundaries() {
+        assert_eq!(
+            extract_tag_inner("<USER_REQUEST>Fix bug</USER_REQUEST>", "USER_REQUEST"),
+            Some("Fix bug")
+        );
+        assert_eq!(
+            extract_tag_inner(
+                "<chat-history-summary>Old</chat-history-summary>\n  <USER_REQUEST>\nFix bug\n</USER_REQUEST>  \nExtra",
+                "USER_REQUEST"
+            ),
+            Some("Fix bug")
+        );
+        assert_eq!(
+            extract_tag_inner("Fix `<USER_REQUEST>` truncation bug", "USER_REQUEST"),
+            None
+        );
+        assert_eq!(
+            extract_tag_inner(
+                "Handle `<USER_REQUEST>` and `</USER_REQUEST>` inline",
+                "USER_REQUEST"
+            ),
+            None
+        );
+        assert_eq!(
+            extract_tag_inner("<USER_REQUEST>Missing closing tag", "USER_REQUEST"),
+            None
+        );
+        assert_eq!(
+            extract_tag_inner(
+                "<USER_REQUEST>Keep inline `</USER_REQUEST>` literal\n</USER_REQUEST>",
+                "USER_REQUEST"
+            ),
+            Some("Keep inline `</USER_REQUEST>` literal")
+        );
+        assert_eq!(
+            extract_tag_inner(
+                "Mentions `<USER_REQUEST>` first\n<USER_REQUEST>Real prompt</USER_REQUEST>",
+                "USER_REQUEST"
+            ),
+            Some("Real prompt")
+        );
+        assert_eq!(
+            extract_tag_inner(
+                "<USER_REQUEST>Wrapped</USER_REQUEST> trailing prose",
+                "USER_REQUEST"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn clean_title_text_preserves_prose_mentioning_tags() {
+        let prose = "Fix `<USER_REQUEST>` and `<chat-history-summary>` parsing in titles";
+        assert_eq!(clean_title_text(prose).as_deref(), Some(prose));
+
+        let unclosed = "<USER_REQUEST>Do not strip an unclosed tag";
+        assert_eq!(clean_title_text(unclosed).as_deref(), Some(unclosed));
+
+        let wrapped = "<USER_REQUEST>Keep me</USER_REQUEST>\n<ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>";
+        assert_eq!(clean_title_text(wrapped).as_deref(), Some("Keep me"));
     }
 }

@@ -137,11 +137,7 @@ pub fn discover_with(mut on_store: impl FnMut(HarnessId, usize)) -> Vec<Session>
     on_store(HarnessId::Amp, out.len());
     scan(HarnessId::Amp, amp::AmpStore::default_root(), &mut out);
     on_store(HarnessId::Antigravity, out.len());
-    scan(
-        HarnessId::Antigravity,
-        antigravity::AntigravityStore::default_root(),
-        &mut out,
-    );
+    scan_antigravity_roots(&antigravity::AntigravityStore::default_roots(), &mut out);
     on_store(HarnessId::Cowork, out.len());
     scan(
         HarnessId::Cowork,
@@ -197,6 +193,157 @@ pub fn discover_with(mut on_store: impl FnMut(HarnessId, usize)) -> Vec<Session>
     out
 }
 
+fn upsert_antigravity(
+    by_id: &mut HashMap<String, (usize, Session)>,
+    order: usize,
+    session: Session,
+) {
+    let id = session.meta.id.clone();
+    match by_id.get(&id) {
+        Some((prev_order, prev))
+            if (prev.updated_at, prev.meta.timestamp)
+                > (session.updated_at, session.meta.timestamp)
+                || ((prev.updated_at, prev.meta.timestamp)
+                    == (session.updated_at, session.meta.timestamp)
+                    && *prev_order <= order) => {}
+        _ => {
+            by_id.insert(id, (order, session));
+        }
+    }
+}
+
+fn scan_antigravity_roots(roots: &[antigravity::AntigravityStore], out: &mut Vec<Session>) {
+    let mut by_id: HashMap<String, (usize, Session)> = HashMap::new();
+    for (order, store) in roots.iter().enumerate() {
+        for d in store.discover().unwrap_or_default() {
+            let session = Session {
+                harness: HarnessId::Antigravity,
+                meta: d.meta,
+                updated_at: file_mtime(&d.reference),
+                locator: Locator::Path(d.reference),
+            };
+            upsert_antigravity(&mut by_id, order, session);
+        }
+    }
+    out.extend(by_id.into_values().map(|(_, s)| s));
+}
+
+/// Discover at most `limit` Antigravity sessions matching `since`, `until`,
+/// and `cwd_matches`, walking `*.db` files newest-mtime first across CLI and
+/// Desktop roots so large stores avoid parsing older sessions once the top
+/// `limit` is provably settled.
+#[must_use]
+pub fn discover_antigravity_limited(
+    limit: usize,
+    since: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
+    cwd_matches: impl Fn(Option<&str>) -> bool + Sync,
+) -> Vec<Session> {
+    discover_antigravity_from_roots_limited(
+        &antigravity::AntigravityStore::default_roots(),
+        limit,
+        since,
+        until,
+        cwd_matches,
+    )
+}
+
+#[cfg(feature = "opencode")]
+fn discover_antigravity_from_roots_limited(
+    roots: &[antigravity::AntigravityStore],
+    limit: usize,
+    since: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
+    cwd_matches: impl Fn(Option<&str>) -> bool + Sync,
+) -> Vec<Session> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut candidates: Vec<(Option<DateTime<Utc>>, usize, PathBuf)> = Vec::new();
+    for (order, store) in roots.iter().enumerate() {
+        for (path, mtime) in store.list_db_paths() {
+            candidates.push((mtime, order, path));
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let grace = chrono::Duration::hours(1);
+    let chunk_size = limit.clamp(16, 64);
+    let mut by_id: HashMap<String, (usize, Session)> = HashMap::new();
+    let mut top_keys: Vec<(DateTime<Utc>, Option<DateTime<Utc>>, usize)> = Vec::new();
+
+    for chunk in candidates.chunks(chunk_size) {
+        let head_mtime = chunk[0].0;
+        if let (Some(since_ts), Some(mt)) = (since, head_mtime)
+            && mt + grace < since_ts
+        {
+            break;
+        }
+        if top_keys.len() >= limit
+            && let Some(mt) = head_mtime
+            && mt + grace < top_keys[limit - 1].0
+        {
+            break;
+        }
+
+        let parsed = crate::harness::filter_map_parallel(chunk, |(mtime, order, path)| {
+            let meta = roots[*order].load_meta(path).ok()?;
+            Some((
+                *order,
+                Session {
+                    harness: HarnessId::Antigravity,
+                    meta,
+                    updated_at: *mtime,
+                    locator: Locator::Path(path.clone()),
+                },
+            ))
+        });
+
+        for (order, session) in parsed {
+            upsert_antigravity(&mut by_id, order, session);
+        }
+
+        top_keys.clear();
+        for (order, session) in by_id.values() {
+            let matches_time = since.is_none_or(|t| session.meta.timestamp >= t)
+                && until.is_none_or(|t| session.meta.timestamp <= t);
+            let matches_cwd = cwd_matches(session.meta.cwd.as_deref());
+            if matches_time && matches_cwd {
+                top_keys.push((session.meta.timestamp, session.updated_at, *order));
+            }
+        }
+        top_keys.sort_by_key(|&(ts, updated, order)| {
+            (std::cmp::Reverse(ts), std::cmp::Reverse(updated), order)
+        });
+        top_keys.truncate(limit);
+    }
+
+    let mut out: Vec<Session> = by_id
+        .into_values()
+        .map(|(_, s)| s)
+        .filter(|session| {
+            let matches_time = since.is_none_or(|t| session.meta.timestamp >= t)
+                && until.is_none_or(|t| session.meta.timestamp <= t);
+            let matches_cwd = cwd_matches(session.meta.cwd.as_deref());
+            matches_time && matches_cwd
+        })
+        .collect();
+    sort_newest_first(&mut out);
+    out.truncate(limit);
+    out
+}
+
+#[cfg(not(feature = "opencode"))]
+fn discover_antigravity_from_roots_limited(
+    _roots: &[antigravity::AntigravityStore],
+    _limit: usize,
+    _since: Option<DateTime<Utc>>,
+    _until: Option<DateTime<Utc>>,
+    _cwd_matches: impl Fn(Option<&str>) -> bool + Sync,
+) -> Vec<Session> {
+    Vec::new()
+}
+
 /// Newest start time first. Copies of one session (Claude Code writes a
 /// second store when a session is resumed from another cwd) share a start
 /// time, so ties go to the most recently modified file: the first copy of an
@@ -216,7 +363,21 @@ fn sort_newest_first(sessions: &mut [Session]) {
 ///
 /// # Errors
 /// When the explicitly selected live backend rejects access or changes shape.
+#[allow(clippy::too_many_lines)]
 pub fn discover_harness(harness: HarnessId) -> Result<Vec<Session>> {
+    fn scan<S>(harness: HarnessId, store: Option<S>, out: &mut Vec<Session>)
+    where
+        S: Store<Ref = PathBuf>,
+    {
+        let discovered = store.map_or_else(Vec::new, |s| s.discover().unwrap_or_default());
+        out.extend(discovered.into_iter().map(|d| Session {
+            harness,
+            meta: d.meta,
+            updated_at: file_mtime(&d.reference),
+            locator: Locator::Path(d.reference),
+        }));
+    }
+
     #[cfg(feature = "cowork_remote")]
     if harness == HarnessId::CoworkRemote {
         let mut out = Vec::new();
@@ -264,10 +425,64 @@ pub fn discover_harness(harness: HarnessId) -> Result<Vec<Session>> {
                 .to_string(),
         });
     }
-    Ok(discover()
-        .into_iter()
-        .filter(|session| session.harness == harness)
-        .collect())
+    let mut out = Vec::new();
+    match harness {
+        HarnessId::ClaudeCode => scan(harness, claude_code::ClaudeStore::default_root(), &mut out),
+        HarnessId::Codex => scan(harness, codex::CodexStore::default_root(), &mut out),
+        HarnessId::Pi => scan(harness, pi::PiStore::default_root(), &mut out),
+        HarnessId::Campfire => scan(harness, campfire::CampfireStore::default_root(), &mut out),
+        HarnessId::Cursor => scan(harness, cursor::CursorStore::default_root(), &mut out),
+        HarnessId::Grok => scan(harness, grok::GrokStore::default_root(), &mut out),
+        HarnessId::GrokBot => scan(harness, grok_bot::GrokBotStore::default_root(), &mut out),
+        HarnessId::Fx => scan(harness, fx::FxStore::default_root(), &mut out),
+        HarnessId::Amp => scan(harness, amp::AmpStore::default_root(), &mut out),
+        HarnessId::Antigravity => {
+            scan_antigravity_roots(&antigravity::AntigravityStore::default_roots(), &mut out);
+        }
+        HarnessId::Cowork => scan(harness, cowork::CoworkStore::default_root(), &mut out),
+        #[cfg(feature = "hermes")]
+        HarnessId::Hermes => {
+            if let Some(store) = hermes::HermesStore::default_root() {
+                for d in store.discover().unwrap_or_default() {
+                    out.push(Session {
+                        harness,
+                        meta: d.meta,
+                        updated_at: None,
+                        locator: Locator::Id(d.reference),
+                    });
+                }
+            }
+        }
+        #[cfg(feature = "opencode")]
+        HarnessId::CursorDesktop => {
+            if let Some(store) = cursor_desktop::CursorDesktopStore::default_root() {
+                for d in store.discover().unwrap_or_default() {
+                    out.push(Session {
+                        harness,
+                        meta: d.meta,
+                        updated_at: None,
+                        locator: Locator::Id(d.reference),
+                    });
+                }
+            }
+        }
+        #[cfg(feature = "opencode")]
+        HarnessId::OpenCode => {
+            if let Some(store) = opencode::OpenCodeStore::default_db() {
+                for d in store.discover().unwrap_or_default() {
+                    out.push(Session {
+                        harness,
+                        meta: d.meta,
+                        updated_at: None,
+                        locator: Locator::Id(d.reference),
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+    sort_newest_first(&mut out);
+    Ok(out)
 }
 
 /// The sessions a `--from` selection names: every local harness when
@@ -397,7 +612,12 @@ impl Session {
             (HarnessId::Fx, Locator::Path(p)) => go(fx::FxStore::default_root(), p),
             (HarnessId::Amp, Locator::Path(p)) => go(amp::AmpStore::default_root(), p),
             (HarnessId::Antigravity, Locator::Path(p)) => {
-                go(antigravity::AntigravityStore::default_root(), p)
+                #[cfg(feature = "opencode")]
+                let store = antigravity::AntigravityStore::default_store_for(p)
+                    .or_else(antigravity::AntigravityStore::default_root);
+                #[cfg(not(feature = "opencode"))]
+                let store = antigravity::AntigravityStore::default_root();
+                go(store, p)
             }
             (HarnessId::Cowork, Locator::Path(p)) => go(cowork::CoworkStore::default_root(), p),
             #[cfg(feature = "hermes")]
@@ -456,7 +676,12 @@ impl Session {
             (HarnessId::Fx, Locator::Path(p)) => go(fx::FxStore::default_root(), p),
             (HarnessId::Amp, Locator::Path(p)) => go(amp::AmpStore::default_root(), p),
             (HarnessId::Antigravity, Locator::Path(p)) => {
-                go(antigravity::AntigravityStore::default_root(), p)
+                #[cfg(feature = "opencode")]
+                let store = antigravity::AntigravityStore::default_store_for(p)
+                    .or_else(antigravity::AntigravityStore::default_root);
+                #[cfg(not(feature = "opencode"))]
+                let store = antigravity::AntigravityStore::default_root();
+                go(store, p)
             }
             (HarnessId::Cowork, Locator::Path(p)) => go(cowork::CoworkStore::default_root(), p),
             // Errors: the Hermes store is read-only.
@@ -1347,5 +1572,131 @@ mod sort_tests {
         ];
         sort_newest_first(&mut sessions);
         assert_eq!(order(&sessions), ["tie-1", "tie-2", "none-1", "none-2"]);
+    }
+}
+
+
+#[cfg(all(test, feature = "opencode"))]
+mod antigravity_discovery_tests {
+    use super::*;
+    use crate::harness::antigravity::{
+        Antigravity, AntigravityDb, AntigravityStore, KeyedBlobRow, StepRow, TrajectoryMetaRow,
+    };
+    use crate::TextCodec;
+
+    fn write_session(store: &AntigravityStore, id: &str, started: &str, cwd: &str, msg: &str) -> PathBuf {
+        fn pb_varint(out: &mut Vec<u8>, mut value: u64) {
+            while value >= 0x80 {
+                out.push(u8::try_from(value & 0x7f).unwrap_or(0) | 0x80);
+                value >>= 7;
+            }
+            out.push(u8::try_from(value).unwrap_or(0));
+        }
+        fn pb_bytes(out: &mut Vec<u8>, field: u64, bytes: &[u8]) {
+            pb_varint(out, (field << 3) | 2);
+            pb_varint(out, bytes.len() as u64);
+            out.extend(bytes);
+        }
+        fn pb_field(out: &mut Vec<u8>, field: u64, value: u64) {
+            pb_varint(out, field << 3);
+            pb_varint(out, value);
+        }
+        let dt: DateTime<Utc> = started.parse().unwrap_or_else(|e| panic!("{e}"));
+        let mut ts_buf = Vec::new();
+        pb_field(&mut ts_buf, 1, u64::try_from(dt.timestamp()).unwrap_or(0));
+        let mut meta_buf = Vec::new();
+        pb_bytes(&mut meta_buf, 1, &ts_buf);
+        pb_field(&mut meta_buf, 3, 4);
+
+        let mut user = Vec::new();
+        pb_bytes(&mut user, 2, msg.as_bytes());
+        let mut payload = Vec::new();
+        pb_field(&mut payload, 1, 14);
+        pb_field(&mut payload, 4, 3);
+        pb_bytes(&mut payload, 5, &meta_buf);
+        pb_bytes(&mut payload, 19, &user);
+
+        let mut ws = Vec::new();
+        let uri = format!("file://{cwd}");
+        pb_bytes(&mut ws, 1, uri.as_bytes());
+        let mut main_blob = Vec::new();
+        pb_bytes(&mut main_blob, 1, &ws);
+        pb_bytes(&mut main_blob, 2, &ts_buf);
+        pb_bytes(&mut main_blob, 6, id.as_bytes());
+
+        let db = AntigravityDb {
+            trajectory_meta: vec![TrajectoryMetaRow {
+                trajectory_id: format!("traj-{id}"),
+                cascade_id: id.into(),
+                trajectory_type: 4,
+                source: 17,
+            }],
+            steps: vec![StepRow {
+                idx: 0,
+                step_type: 14,
+                status: 3,
+                has_subtrajectory: false,
+                metadata: meta_buf,
+                error_details: Vec::new(),
+                permissions: Vec::new(),
+                task_details: Vec::new(),
+                render_info: Vec::new(),
+                step_payload: payload,
+                step_format: 0,
+            }],
+            gen_metadata: Vec::new(),
+            executor_metadata: Vec::new(),
+            parent_references: Vec::new(),
+            battle_mode_infos: Vec::new(),
+            trajectory_metadata_blob: vec![KeyedBlobRow {
+                id: "main".into(),
+                data: main_blob,
+            }],
+            transcript: None,
+            transcript_full: None,
+        };
+        let json = serde_json::to_string(&db).unwrap_or_else(|e| panic!("{e}"));
+        let transcript = Antigravity::from_text(&json).unwrap_or_else(|e| panic!("{e}"));
+        store.save(&transcript).unwrap_or_else(|e| panic!("{e}")).reference
+    }
+
+    #[test]
+    fn multi_root_scan_deduplicates_by_id_and_applies_filters() {
+        let cli_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let desk_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let cli = AntigravityStore::new(cli_dir.path());
+        let desk = AntigravityStore::new(desk_dir.path());
+
+        write_session(&cli, "shared-id", "2026-12-01T10:00:00Z", "/repo/a", "from cli");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write_session(&desk, "shared-id", "2026-12-01T10:00:00Z", "/repo/a", "from desktop newer");
+        write_session(&desk, "desk-only", "2026-12-02T10:00:00Z", "/repo/b", "desktop session");
+        write_session(&cli, "cli-old", "2026-11-01T10:00:00Z", "/repo/a", "old cli");
+
+        let mut all = Vec::new();
+        scan_antigravity_roots(&[cli.clone(), desk.clone()], &mut all);
+        sort_newest_first(&mut all);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].meta.id, "desk-only");
+        assert_eq!(all[1].meta.id, "shared-id");
+        assert_eq!(all[1].meta.title.as_deref(), Some("from desktop newer"));
+        assert_eq!(all[2].meta.id, "cli-old");
+
+        let filtered = discover_antigravity_from_roots_limited(
+            &[cli, desk],
+            1,
+            Some("2026-11-15T00:00:00Z".parse().unwrap_or_else(|e| panic!("{e}"))),
+            Some("2026-12-01T23:59:59Z".parse().unwrap_or_else(|e| panic!("{e}"))),
+            |cwd| cwd == Some("/repo/a"),
+        );
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].meta.id, "shared-id");
+        assert_eq!(filtered[0].meta.title.as_deref(), Some("from desktop newer"));
+    }
+
+    #[test]
+    fn default_store_for_rejects_foreign_roots() {
+        let foreign = PathBuf::from("/tmp/not-antigravity/conversations/abc.db");
+        assert!(AntigravityStore::default_store_for(&foreign).is_none());
     }
 }
