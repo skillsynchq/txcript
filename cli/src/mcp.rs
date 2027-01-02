@@ -79,6 +79,14 @@ struct ReadSessionRequest {
     id: String,
     /// Only look in this harness. Omit to look across every harness.
     from: Option<String>,
+    /// When true, return a compact one-line-per-message outline (1-based
+    /// ordinal, role, tool counts, and first-line summary) instead of full
+    /// message bodies.
+    outline: Option<bool>,
+    /// Optional comma-separated filter of roles/blocks to keep (`user`,
+    /// `assistant`, `tool`, `reasoning`). Canonical 1-based ordinals are
+    /// preserved.
+    roles: Option<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -373,7 +381,7 @@ impl SessionServer {
     /// token-optimized text projection `txcript view` prints. The optional
     /// harness scope behaves like `--from` on `txcript continue`.
     #[tool(
-        description = "Read a local session by id (any unambiguous prefix) or exact title as token-optimized text. Append `#range` (1-based inclusive, e.g. `abc#5-12`) to read part of it; reads over the byte budget are refused with suggested sub-ranges. Omit `from` to search every harness.",
+        description = "Read a local session by id (any unambiguous prefix) or exact title as token-optimized text. Append `#range` (1-based inclusive, e.g. `abc#5-12`) to read part of it, pass `outline: true` for a one-line-per-message index, or pass `roles` (e.g. `user,assistant`) to drop heavy tool/reasoning blocks. Reads over the byte budget are refused with suggested sub-ranges. Omit `from` to search every harness.",
         annotations(title = "Read session", read_only_hint = true)
     )]
     fn read_session(
@@ -381,11 +389,18 @@ impl SessionServer {
         Parameters(request): Parameters<ReadSessionRequest>,
     ) -> Result<String, ErrorData> {
         let from = parse_from(request.from.as_deref())?;
+        let filters = match request.roles.as_deref() {
+            Some(spec) => crate::view::parse_roles(spec)
+                .map_err(|e| ErrorData::invalid_params(e, None))?
+                .to_text_filters(),
+            None => text::TextFilters::default(),
+        };
+        let outline = request.outline.unwrap_or(false);
         if let Some((_, loaded)) = super::load_direct_remote(&request.id, from) {
             let (common, span_req) =
                 loaded.map_err(|error| ErrorData::internal_error(error, None))?;
             let src = crate::fragment::parse_ref(&request.id).0;
-            return render_read_session(src, &common, span_req.as_ref());
+            return render_read_session(src, &common, span_req.as_ref(), outline, filters);
         }
         let sessions = discover_scoped(from)?;
         // A whole-input match (a title that itself contains `#12`) beats the
@@ -405,7 +420,7 @@ impl SessionServer {
         let common = session.read().map_err(|error| {
             ErrorData::internal_error(format!("reading session `{src}`: {error}"), None)
         })?;
-        render_read_session(src, &common, span_req.as_ref())
+        render_read_session(src, &common, span_req.as_ref(), outline, filters)
     }
 }
 
@@ -413,6 +428,8 @@ fn render_read_session(
     src: &str,
     common: &txcript::Transcript<txcript::Common>,
     span_req: Option<&crate::fragment::SpanReq>,
+    outline: bool,
+    filters: text::TextFilters,
 ) -> Result<String, ErrorData> {
     let total = common.body.len();
     let span = match span_req {
@@ -422,7 +439,12 @@ fn render_read_session(
         None => Span(0..total),
     };
     // `resolve` bounds-checked against `total`, so the render lands.
-    let rendered = text::to_text_fragment(common, &span).ok_or_else(|| {
+    let rendered = if outline {
+        text::to_outline_fragment(common, &span, filters)
+    } else {
+        text::to_text_fragment_filtered(common, &span, filters)
+    }
+    .ok_or_else(|| {
         ErrorData::internal_error(
             format!("range is out of bounds — the session has {total} messages"),
             None,
@@ -466,7 +488,7 @@ fn over_budget(
     let more = if chunks.len() > 12 { ", …" } else { "" };
     format!(
         "session `{src}` renders to {rendered} bytes, over the {READ_BUDGET}-byte read budget — \
-         read it in ranges: {shown}{more}"
+         pass `outline: true`, `roles: \"user,assistant\"`, or read it in ranges: {shown}{more}"
     )
 }
 
@@ -582,6 +604,8 @@ mod tests {
 
         let read = SessionServer::read_session_tool_attr();
         assert_eq!(read.input_schema["required"], serde_json::json!(["id"]));
+        assert!(read.input_schema["properties"].get("outline").is_some());
+        assert!(read.input_schema["properties"].get("roles").is_some());
     }
 
     #[test]
